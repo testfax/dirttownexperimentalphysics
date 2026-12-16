@@ -1,0 +1,118 @@
+"""Build or test Dirt Town Experimental Physics from a clean checkout."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parent
+SRC = ROOT / "src"
+OUTPUT = ROOT / "build"
+PREFIX = "mods/DirtTownExperimentalPhysics/"
+
+
+def map_game(path, output):
+    """Reconstruct the preferred PE image for the offline C++ checks."""
+    raw = path.read_bytes()
+    if len(raw) < 64 or raw[:2] != b"MZ":
+        raise SystemExit("Expected a Windows executable")
+    pe, = struct.unpack_from("<I", raw, 60)
+    if pe + 264 > len(raw) or raw[pe:pe + 4] != b"PE\0\0":
+        raise SystemExit("Bad PE header")
+    count, = struct.unpack_from("<H", raw, pe + 6)
+    opt, = struct.unpack_from("<H", raw, pe + 20)
+    size, headers = struct.unpack_from("<II", raw, pe + 80)
+    start = pe + 24 + opt
+    if not (1 <= count <= 96 and start + 40 * count <= headers <= min(size, len(raw))
+            and size <= 256 * 1024 * 1024):
+        raise SystemExit("Invalid image size or section table")
+    mapped = bytearray(size)
+    mapped[:headers] = raw[:headers]
+    for i in range(count):
+        rva, n, source = struct.unpack_from("<III", raw, start + i * 40 + 12)
+        if n and (rva < headers or rva + n > size or source + n > len(raw)):
+            raise SystemExit("Section outside image")
+        mapped[rva:rva+n] = raw[source:source+n]
+    output.write_bytes(mapped)
+
+
+def run_tests(compiler, games):
+    with tempfile.TemporaryDirectory() as folder:
+        exe = Path(folder) / ("tests.exe" if os.name == "nt" else "tests")
+        subprocess.run([compiler, "-std=c++17", "-O2", "-Wall", "-Wextra",
+                        str(SRC / "tests.cpp"), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+        for path in games:
+            print("Checking", path, flush=True)
+            mapped = Path(folder) / "game.bin"
+            map_game(path, mapped)
+            subprocess.run([str(exe), str(mapped)], check=True)
+
+
+def build(zig, sdk):
+    header = sdk / "modloader.h"
+    if not header.is_file():
+        raise SystemExit(f"Set --sdk to the folder containing modloader.h. Missing {header}")
+    OUTPUT.mkdir(exist_ok=True)
+    dll = OUTPUT / "DirtTownExperimentalPhysics.dll"
+    resource = OUTPUT / "version.res"
+    subprocess.run([zig, "rc", "--", str(SRC / "version.rc"), str(resource)], check=True)
+    subprocess.run([zig, "cc", "-target", "x86_64-windows-gnu", "-std=c++17",
+                    "-Wall", "-Wextra", "-Werror", "-shared", "-O2", "-s",
+                    "-fms-extensions", "-fno-rtti", "-I", str(sdk),
+                    str(SRC / "DirtTownExperimentalPhysics.cpp"), str(resource), "-o", str(dll)], check=True)
+    files = {"DirtTownExperimentalPhysics.dll": dll.read_bytes()}
+    for file, target in [("mod.toml", "mod.toml"), ("README.md", "README.txt")]:
+        files[target] = (ROOT / file).read_text(encoding="utf-8").replace("\n", "\r\n").encode()
+    for path in sorted(SRC.iterdir()):
+        if path.suffix in {".hpp", ".cpp", ".rc"}:
+            files["docs/source/" + path.name] = path.read_bytes()
+    archive = OUTPUT / "DirtTownExperimentalPhysics.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as out:
+        for name, data in sorted(files.items()):
+            # Keep rebuilds of this archive independent of the local clock.
+            info = zipfile.ZipInfo(PREFIX + name, (2026, 12, 15, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            out.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    with zipfile.ZipFile(archive) as check:
+        if check.testzip() or any(check.read(PREFIX + key) != val for key, val in files.items()):
+            raise SystemExit("Archive verification failed")
+    # Also support updating an extracted folder, which wins over any ZIP.
+    version = next(line.split('"')[1] for line in files["mod.toml"].decode().splitlines()
+                   if line.startswith("version = "))
+    direct = OUTPUT / f"DirtTownExperimentalPhysics-{version}-ExtractToMods.zip"
+    with zipfile.ZipFile(direct, "w") as out:
+        for key in ("DirtTownExperimentalPhysics.dll", "mod.toml"):
+            info = zipfile.ZipInfo("DirtTownExperimentalPhysics/" + key, (2026, 12, 15, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            out.writestr(info, files[key], compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    with zipfile.ZipFile(direct) as check:
+        if check.testzip() or any(check.read("DirtTownExperimentalPhysics/" + key) != files[key]
+                                  for key in ("DirtTownExperimentalPhysics.dll", "mod.toml")):
+            raise SystemExit("ExtractToMods verification failed")
+    print(direct)
+    print("SHA-256", hashlib.sha256(direct.read_bytes()).hexdigest())
+    print(archive)
+    print("SHA-256", hashlib.sha256(archive.read_bytes()).hexdigest())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--test", action="store_true", help="Run standalone tests only")
+    parser.add_argument("--game", action="append", default=[], type=Path,
+                        help="Run offline compatibility tests against dirttown.exe (repeatable)")
+    parser.add_argument("--cxx", default=os.environ.get("CXX", "c++"), help="Host C++ compiler")
+    parser.add_argument("--zig", default="zig", help="Zig executable")
+    parser.add_argument("--sdk", type=Path, help="Directory containing modloader.h")
+    args = parser.parse_args()
+    if args.test or args.game:
+        run_tests(args.cxx, args.game)
+    elif args.sdk:
+        build(args.zig, args.sdk.resolve())
+    else:
+        parser.error("Choose --test, --game or --sdk")
