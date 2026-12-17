@@ -74,7 +74,7 @@ def build(zig, sdk):
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as out:
         for name, data in sorted(files.items()):
             # Keep rebuilds of this archive independent of the local clock.
-            info = zipfile.ZipInfo(PREFIX + name, (2026, 12, 15, 0, 0, 0))
+            info = zipfile.ZipInfo(PREFIX + name, (2026, 12, 17, 0, 0, 0))
             info.create_system = 3
             info.external_attr = 0o100644 << 16
             out.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
@@ -84,10 +84,10 @@ def build(zig, sdk):
     # Also support updating an extracted folder, which wins over any ZIP.
     version = next(line.split('"')[1] for line in files["mod.toml"].decode().splitlines()
                    if line.startswith("version = "))
-    direct = OUTPUT / f"DirtTownExperimentalPhysics-{version}-ExtractToMods.zip"
+    direct = OUTPUT / f"DirtTownExperimentalPhysics_{version}.zip"
     with zipfile.ZipFile(direct, "w") as out:
         for key in ("DirtTownExperimentalPhysics.dll", "mod.toml"):
-            info = zipfile.ZipInfo("DirtTownExperimentalPhysics/" + key, (2026, 12, 15, 0, 0, 0))
+            info = zipfile.ZipInfo("DirtTownExperimentalPhysics/" + key, (2026, 12, 17, 0, 0, 0))
             info.create_system = 3
             info.external_attr = 0o100644 << 16
             out.writestr(info, files[key], compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
