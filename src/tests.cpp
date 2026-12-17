@@ -1,4 +1,4 @@
-#include "soil_tests.hpp"
+#include "pack_tests.hpp"
 
 namespace checks {
 using namespace dt::discovery;
@@ -40,6 +40,7 @@ inline bool probe(const char* path){
     memcpy(&base,data.data()+pe+48,8);
     Image im{};
     if(!im.init(data.data(),data.size(),base))return false;
+    packing::probe(im,data);
     terrain::probe(im,data);
     return true;
 }
@@ -48,6 +49,7 @@ inline bool probe(const char* path){
 int main(int argc,char** argv){
     checks::patterns();
     if(argc==1){
+        checks::packing::run();
         checks::terrain::run();
         checks::terrain::checkRest({},{});
     }else if(argc!=2 || !checks::probe(argv[1])){

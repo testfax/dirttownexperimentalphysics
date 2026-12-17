@@ -80,12 +80,14 @@ struct WheelSpread {
     Site site;
     Run rows[maxRows];
     Area bands[maxRows];
+    bool anchored[maxRows];
     View<float> a,b,press;
     unsigned used,offers;
     Handoff pending;
     bool active;
     void reset(){site.world=0;active=false;pending.world=0;}
-    bool open(const Site& previous,const Layout& l,const Settlement& path,const WheelSites& ws){
+    bool open(const Site& previous,const Layout& l,const Settlement& path,const WheelSites& ws,
+              const Frame* frame=nullptr){
         reset();used=offers=0;
         if(!previous.world || !ws.ready() || !path.limitA || !path.limitB ||
            !site.open(previous.world,l) || !site.follows(previous) || site.step>.50f)return false;
@@ -106,20 +108,26 @@ struct WheelSpread {
             Tracks shape{};
             if(!shape.fit(poses,Size::read(l,m)))continue;
             if(used+shape.count>maxRows)return false;
+            const Stop* stop=frame && &frame->site==&previous && slot<previous.machines.size
+                ?&frame->stops[slot]:nullptr;
+            const bool parked=stop && stop->age==stableTicks &&
+                stop->rocks(m,poses,site.step) && Stop::still(m,l,true);
             for(unsigned i=0;i<shape.count;i++){
                 auto& r=shape.run[i];
                 auto range=sqrt(r.wx*r.wx+r.wz*r.wz)+1.50;
                 rows[used]=r;
+                anchored[used]=parked;
                 bands[used++]={slot,r.a,r.dx,r.dz,r.dx*r.dx+r.dz*r.dz,range*range};
             }
         }
         active=used!=0;
         return active;
     }
-    bool under(uint32_t id) const {
+    bool under(uint32_t id,bool parkedOnly=false) const {
         auto p=Guard::cellCenter(site,id);
         double sole;
-        for(unsigned i=0;i<used;++i)if(rows[i].contains(p,sole))return true;
+        for(unsigned i=0;i<used;++i)
+            if((!parkedOnly || anchored[i]) && rows[i].overlaps(p,site.step,sole))return true;
         return false;
     }
     bool openGround(uint32_t id,float top) const {
@@ -127,6 +135,38 @@ struct WheelSpread {
         // receiver with a local obstruction or insufficient clearance.
         return !under(id) && press.get(id)>top+.25f && a.get(id)>top+.25f &&
                b.get(id)>top+.25f && site.limits.get(id)>top+.25f;
+    }
+    // The wheel pass already cut this material. When it aims back under
+    // a parked tread, offer the same transfer at the nearest free edge.
+    // Stay on this block, avoid uphill moves and never skip an obstruction.
+    uint32_t outside(uintptr_t ground,uint32_t id,float h,Surface surface) const {
+        int x=int(id%site.w),z=int(id/site.w);
+        constexpr int dir[4][2]={{1,0},{-1,0},{0,1},{0,-1}};
+        bool closed[4]{};
+        for(int step=1;step<=5 && step*site.step<=1.25f;++step){
+            uint32_t best=id;
+            float low=h+allowance;
+            bool more=false;
+            for(int i=0;i<4;++i){
+                if(closed[i])continue;
+                closed[i]=true;
+                int xx=x+step*dir[i][0],zz=z+step*dir[i][1];
+                if(uint32_t(xx)>=site.w || uint32_t(zz)>=site.h ||
+                   xx/32!=x/32 || zz/32!=z/32)continue;
+                uint32_t next=uint32_t(zz)*site.w+uint32_t(xx);
+                float top;
+                if(!Guard::sample(surface,ground,next,top) || top>h+allowance ||
+                   !(a.get(next)>top && b.get(next)>top && site.limits.get(next)>top))continue;
+                if(under(next,true)){
+                    closed[i]=false;more=true;
+                }else if(top<low && openGround(next,top)){
+                    low=top;best=next;
+                }
+            }
+            if(best!=id || !more)return best;
+        }
+        // The native transfer owns its volume. Never discard a transfer.
+        return id;
     }
     uint32_t pick(uintptr_t ground,uint32_t id,Surface surface,bool gentle){
         if(!active || offers>=4096 || id>=site.limits.size)return id;
@@ -139,6 +179,7 @@ struct WheelSpread {
         if(x<1 || z<1 || x+1>=int(site.w) || z+1>=int(site.h))return id;
         float h;
         if(!Guard::sample(surface,ground,id,h))return id;
+        if(under(id,true))return outside(ground,id,h,surface);
         // Count the eight inclines. A uniform slope, trench edge or flat
         // shoulder has at most four downhill neighbors. Never redirect
         // simply because a particular machine is close to the soil.

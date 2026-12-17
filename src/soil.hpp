@@ -79,7 +79,7 @@ struct Size {
 };
 // Project the two outside roller centres of EACH run separately. Roll and
 // pitch can move one end longitudinally relative to the neighboring row.
-// Only cell centres within the flat run are contacts. No blade/end buffer.
+// Test the actual cell square against each flat run. No blade/end buffer.
 struct Run {
     Point a,b;
     double dx,dz,wx,wy,wz,det;
@@ -106,6 +106,22 @@ struct Run {
         double x=p.x-a.x,z=p.z-a.z;
         double t=(x*wz-z*wx)/det,v=(dx*z-dz*x)/det;
         if(t<0 || t>1 || fabs(v)>1)return false;
+        sole=a.y+t*(b.y-a.y)+v*wy;
+        return true;
+    }
+    // Separating axes of a projected tread parallelogram and a grid square.
+    // A cell crossing the edge supports a wheel even if its centre is outside.
+    // A shared boundary alone leaves the neighboring cell available.
+    bool overlaps(Point p,double step,double& sole) const {
+        double x=p.x-a.x,z=p.z-a.z,h=step*.5;
+        if(fabs(x-.5*dx)>=.5*fabs(dx)+fabs(wx)+h ||
+           fabs(z-.5*dz)>=.5*fabs(dz)+fabs(wz)+h)return false;
+        double along=x*wz-z*wx,across=dx*z-dz*x;
+        if(fabs(along-.5*det)>=.5*fabs(det)+h*(fabs(wx)+fabs(wz)) ||
+           fabs(across)>=fabs(det)+h*(fabs(dx)+fabs(dz)))return false;
+        double t=along/det,v=across/det;
+        t=t<0?0:t>1?1:t;
+        v=v<-1?-1:v>1?1:v;
         sole=a.y+t*(b.y-a.y)+v*wy;
         return true;
     }
@@ -180,6 +196,14 @@ struct Stop {
     bool matches(uintptr_t m,const View<Wheel>& poses) const {
         return key==m && wheels==poses.size && wheels &&
             close(m,poses,.18);
+    }
+    // Compare against the anchored pose, not just the previous sample.
+    // Weight transfer can move a roller vertically without any tread travel.
+    bool rocks(uintptr_t m,const View<Wheel>& poses,float step) const {
+        if(!tracked || leaving || !close(m,poses,.55))return false;
+        double drift=fmin(.08,double(step)*.25);
+        return horizontal(first,poses.get(0).p)<=drift*drift &&
+               horizontal(last,poses.get(wheels-1).p)<=drift*drift;
     }
     // Very small impulses can momentarily exceed the acquisition threshold
     // when a parked machine rocks. Check wheel displacement as well as speed.
@@ -265,12 +289,12 @@ struct Frame {
     uint32_t areaCount;
     bool blend,damping,settling;
     Site site;
-    uint32_t count,held,rollers,exits,paired;
+    uint32_t count,held,rollers,exits,paired,tightened;
     Stop stops[maxSlots];
     Cell cells[maxCells];
     uint16_t table[maxCells*2];
     void begin(const Site& now){
-        site=now;count=held=rollers=areaCount=exits=paired=0;
+        site=now;count=held=rollers=areaCount=exits=paired=tightened=0;
         memset(table,0,sizeof table);
     }
     Cell* find(uintptr_t key,uint32_t id,bool create=false){
@@ -424,9 +448,19 @@ struct Bank {
                         auto& used=seen[(dz+reach)*diameter+(dx+reach)];
                         if(used || (dx*dx+dz*dz)*site.step*site.step>1.5625f)return;
                         auto c=read(id);
-                        if(!c || c->planned+layer>c->room+1.e-5f ||
-                           c->planned+layer>q.y+allowance ||
+                        if(!c || c->planned+layer>q.y+allowance ||
                            c->planned>cursor->planned+grade*run+allowance)return;
+                        // An offer below the middle of a wide tread may
+                        // need to pass another covered cell to reach the
+                        // edge. Never place it there or cross a lower tool.
+                        if(c->under){
+                            if(blocked && origin->under && cursor->under &&
+                               c->room>=c->top && c->planned<=cursor->planned+allowance){
+                                used=true;frontier[end++]=c;
+                            }
+                            return;
+                        }
+                        if(c->planned+layer>c->room+1.e-5f)return;
                         used=true;frontier[end++]=c;
                         float cost=c->planned+site.step*grade*.10f*float(dx*dx+dz*dz);
                         if(cost<score && fits(*c)){score=cost;best=c;}
@@ -488,14 +522,14 @@ struct Guard {
                 f.areas[f.areaCount++]={slot,r.a,r.dx,r.dz,r.dx*r.dx+r.dz*r.dz,reach*reach};
             }
             double x=(r.a.x+r.dx*.5)/s.step-s.ox,z=(r.a.z+r.dz*.5)/s.step-s.oz;
-            int rx=int((fabs(r.dx)*.5+fabs(r.wx))/s.step)+1;
-            int rz=int((fabs(r.dz)*.5+fabs(r.wz))/s.step)+1;
+            int rx=int((fabs(r.dx)*.5+fabs(r.wx))/s.step+.5)+1;
+            int rz=int((fabs(r.dz)*.5+fabs(r.wz))/s.step+.5)+1;
             if(!(x>=-rx && x<s.w+rx && z>=-rz && z<s.h+rz))continue;
             for(int j=int(z)-rz;j<=int(z)+rz;++j)for(int i=int(x)-rx;i<=int(x)+rx;++i){
                 if(uint32_t(i)>=s.w || uint32_t(j)>=s.h)continue;
                 uint32_t id=uint32_t(j)*s.w+uint32_t(i);
                 double sole;
-                if(!r.contains(cellCenter(s,id),sole))continue;
+                if(!r.overlaps(cellCenter(s,id),s.step,sole))continue;
                 auto c=f.find(stop.key,id,true);
                 if(!c)return false;
                 if(c->held)continue;
@@ -506,12 +540,9 @@ struct Guard {
                 }else{
                     float top;
                     if(!sample(get,s.world+l.ground,id,top))continue;
-                    // A suspended roller must not preserve a hollow in the
-                    // terrain. Leave room for solid soil up to its underside.
-                    if(stop.size.radius){
-                        if(sole-top>1.5 || top-sole>.45)continue;
-                        if(sole-top>contactGap)top=float(sole)-allowance;
-                    }else if(sole-top>1.5 || top-sole>.15)continue;
+                    // Anchor to existing soil even at an unloaded end. Filling
+                    // the temporary space below a raised roller ratchets it up.
+                    if(sole-top>1.5 || top-sole>(stop.size.radius?.45:.15))continue;
                     c->cap=top+allowance;
                 }
                 c->held=true;c->slot=slot;c->age=stableTicks;++f.held;
@@ -560,10 +591,11 @@ struct Guard {
             View<Wheel> poses{};
             if(!poses.open(m+l.poses,512) || poses.size!=wheels.size)continue;
             const Stop* old=continuous && slot<prev.site.machines.size?&prev.stops[slot]:nullptr;
-            bool same=old && old->matches(m,poses);
+            bool rocking=old && old->rocks(m,poses,now.step);
+            bool same=rocking || (old && old->matches(m,poses));
             bool still=Stop::still(m,l,same && old->age==stableTicks);
             if(old && old->tracked && old->close(m,poses,.70) &&
-               (old->leaving || !still || !old->close(m,poses,allowance))){
+               (old->leaving || !still || !rocking)){
                 stop=*old;
                 stop.first=poses.get(0).p;stop.last=poses.get(poses.size-1).p;
                 stop.rebuilt=true;stop.seeded=stop.tracked=false;
@@ -638,7 +670,20 @@ struct Guard {
             if(!sample(surface,world+l.ground,c.id,top) || c.lowest-top>contactGap || c.lowest-top<-.12f)continue;
             c.cap=top+allowance;c.held=true;c.age=stableTicks;next.held++;
         }
-        if(kept!=next.held || (prev.site.world==world && prev.held!=kept))
+        // A rut cut after parking lowers the support surface. Never let
+        // refill restore the old, higher grade while a tread still covers it.
+        // Sample only held tread cells. A lower limit must reach the native
+        // pressure grid even when the number of protected cells is unchanged.
+        if(kept)for(uint32_t i=0;i<next.count;i++){
+            Cell& c=next.cells[i];
+            if(!c.held || !next.stops[c.slot].tracked)continue;
+            float top;
+            if(sample(surface,world+l.ground,c.id,top) && top+allowance<c.cap){
+                c.cap=top+allowance;
+                ++next.tightened;
+            }
+        }
+        if(next.tightened || kept!=next.held || (prev.site.world==world && prev.held!=kept))
             *(uint8_t*)(world+l.dirty)=1;
         if(next.held && fetch<uint8_t>(world+l.dirty) && !combine(next,l))return false;
         current=1-current;
@@ -660,7 +705,9 @@ struct Guard {
             auto m=now.machines.get(slot);
             View<Wheel> poses{};
             valid[slot]=m==stop.key && pointer(m,8) && poses.open(m+l.poses,512) &&
-                (stop.tracked?stop.close(m,poses,allowance):(Stop::still(m,l,true) && stop.matches(m,poses)));
+                (stop.tracked?(stop.close(m,poses,allowance) ||
+                    (stop.rocks(m,poses,now.step) && Stop::still(m,l,true))):
+                    (Stop::still(m,l,true) && stop.matches(m,poses)));
         }
         for(uint32_t i=0;i<prev.count;i++){
             const auto& c=prev.cells[i];

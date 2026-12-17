@@ -332,6 +332,13 @@ inline void run(Layout l={},Settlement path={}){
     assert(!sloped.contains({sloped.b.x+.001,0,sloped.b.z,0},sole));
     assert(!sloped.contains({middle.x,0,middle.z+.321,0},sole));
     assert(!sloped.contains({sloped.a.x-.001,0,sloped.a.z,0},sole));
+    assert(sloped.overlaps({sloped.a.x-.124,0,sloped.a.z,0},.25,sole));
+    assert(!sloped.overlaps({sloped.a.x-.126,0,sloped.a.z,0},.25,sole));
+    Run flat{};
+    assert(flat.setup({0,1,0,0},{3,1,0,0},{.5,.25},{0,0,1,0}));
+    assert(!flat.overlaps({-.125,0,0,0},.25,sole));
+    assert(!flat.overlaps({1.5,0,.375,0},.25,sole));
+    assert(flat.overlaps({1.5,0,.374,0},.25,sole));
     // Check both known data-accessor forms with a mock image. Simulate a
     // loaded 0.80 m tread at one side and a suspended tread on the other.
     auto savedLayout=l;
@@ -357,9 +364,72 @@ inline void run(Layout l={},Settlement path={}){
     for(int i=7;i<14;i++)rollers[i].p.y+=.40;
     park();g.deposit(w,l,true);
     assert(fabs(limits[id(0,-4)]-30.001f)<.00001f);
-    assert(fabs(limits[id(0,4)]-30.40f)<.0001f);
-    assert(limits[id(7,4)]==1.e30f && limits[id(0,2)]==1.e30f);
-    done();l=savedLayout;put(m,uintptr_t(0));
+    assert(fabs(limits[id(0,4)]-30.001f)<.00001f);
+    // Centre 50 cm from the roller, inner edge 37.5 cm. The tread
+    // overlaps the first 2.5 cm of this cell, but nothing beyond it.
+    assert(limits[id(0,2)]<30.002f && limits[id(0,1)]==1.e30f);
+    assert(limits[id(7,4)]==1.e30f && limits[id(0,0)]==1.e30f);
+    done();
+    {
+        // F8 57452. These are measured one-second body samples and the
+        // final surface at (76.625,72.125). Roller dimensions, intermediate
+        // poses, flat starting grade and deposit offers are test inputs.
+        struct Pose {double x,y,z,yaw,pitch,roll;};
+        const Pose data[]={
+            {74.73127,32.07768,72.37263,131.2813,1.034903,6.753894},
+            {74.71699,32.08391,72.37366,131.1833,2.842136,5.167933},
+            {74.71715,32.08734,72.37442,131.1857,3.010627,5.049510},
+            {74.71624,32.08907,72.37465,131.1788,3.100988,4.964634},
+            {74.71667,32.08876,72.37456,131.1792,3.128503,4.933906},
+            {74.71668,32.08878,72.37458,131.1784,3.133775,4.934912},
+            {74.71671,32.08866,72.37460,131.1775,3.136716,4.939004}
+        };
+        auto pose=[&](int t){
+            int n=t==360?5:t/60;
+            auto mix=[&](double Pose::*v){
+                return data[n].*v+(data[n+1].*v-data[n].*v)*((t-60*n)/60.);
+            };
+            constexpr double rad=.017453292519943295;
+            double yaw=mix(&Pose::yaw)*rad,pitch=mix(&Pose::pitch)*rad,roll=mix(&Pose::roll)*rad;
+            Point axis{cos(yaw)*cos(roll)-sin(yaw)*sin(pitch)*sin(roll),
+                       cos(pitch)*sin(roll),-sin(yaw)*cos(roll)-cos(yaw)*sin(pitch)*sin(roll),0};
+            Point length{sin(yaw)*cos(pitch),sin(pitch),cos(yaw)*cos(pitch),0};
+            for(int i=0;i<14;++i){
+                auto& r=rollers[i];double u=i<7?1.2:-1.2,v=(i%7-3)*(2./3.);
+                r.basis[0]=float(axis.x);r.basis[1]=float(axis.y);r.basis[2]=float(axis.z);
+                r.p={mix(&Pose::x)+u*axis.x+v*length.x,mix(&Pose::y)-.29+u*axis.y+v*length.y,
+                     mix(&Pose::z)+u*axis.z+v*length.z,0};
+            }
+        };
+        const uint32_t corner=288*512+306;
+        layers[0]=30.3187f;
+        pose(0);park();
+        auto start=g.last().find(m,corner);
+        assert(start && start->held);
+        unsigned open=0;
+        for(int i=1;i<=360;i++){
+            pose(i);g.deposit(w,l,true);
+            open+=unsigned(capacity(31.3187f,limits[corner],1));
+            done();advance();done();
+        }
+        printf("F8 57452. Modeled deposit windows at tread cell (76.625,72.125): %u/360 open.\n",open);
+        assert(!open);
+        // A loaded roller can compact its support while parked. Keep the
+        // lower limit across later offers and preserve a stricter tool.
+        layers[0]-=.08f;advance();
+        assert(world[l.dirty] && fabs(merged(corner)-31.2397f)<.0001f);done();
+        layers[0]+=.08f;advance();done();
+        g.deposit(w,l,true);assert(fabs(limits[corner]-31.2397f)<.0001f);done();
+        limits[corner]=31.2f;g.deposit(w,l,true);assert(limits[corner]==31.2f);done();
+        limits[corner]=1.e30f;
+        for(int i=0;i<14;++i)rollers[i].p.y+=.18;
+        g.deposit(w,l,true);assert(limits[corner]<31.24f);done();
+        for(int i=0;i<14;++i)rollers[i].p.x+=.3;
+        g.deposit(w,l,true);assert(limits[corner]==1.e30f);done();
+        layers[0]=29.f;
+        for(auto& r:rollers)r.basis[1]=0;
+    }
+    l=savedLayout;put(m,uintptr_t(0));
     // Apply the capture's body rotation to synthetic 7-roller rows.
     const double qx=-.2765,qy=-.6683,qz=.0546,qw=.6884;
     Point axle{1-2*(qy*qy+qz*qz),2*(qx*qy+qw*qz),2*(qx*qz-qw*qy),0};
@@ -382,8 +452,17 @@ inline void run(Layout l={},Settlement path={}){
         assert(g.last().held>40);
         for(int x=-10;x<=10;x++)for(int z=-10;z<=10;z++){
             double u=.25*(x*cos(angle)+z*sin(angle)),v=.25*(z*cos(angle)-x*sin(angle));
-            if(fabs(u)>1.50001 || fabs(fabs(v)-1.)>.30001)assert(!held(x,z));
+            double margin=.125*(fabs(sin(angle))+fabs(cos(angle)));
+            if(fabs(u)>1.50001+margin || fabs(fabs(v)-1.)>.30001+margin)assert(!held(x,z));
             if(fabs(u)<1.49999 && fabs(fabs(v)-1.)<.29999)assert(held(x,z));
+            // Independent overlap check by dense samples on the cell.
+            bool overlap=false;
+            for(int a=-12;a<=12;++a)for(int b=-12;b<=12;++b){
+                double uu=u+.01*(a*cos(angle)+b*sin(angle));
+                double vv=v+.01*(b*cos(angle)-a*sin(angle));
+                if(fabs(uu)<1.5 && fabs(fabs(vv)-1.)<.30)overlap=true;
+            }
+            if(overlap)assert(held(x,z));
         }
     }
     // Multiple independent roller rows, without slot or machine IDs.
@@ -497,6 +576,16 @@ inline void run(Layout l={},Settlement path={}){
     limits[from]=9.f;assert(!place(face));limits[from]=1.e30f;
     grid[from][0]=grid[to][0]=30.f;
     auto under=load(id(6,4),1);assert(!place(under,false));assert(place(under));
+    auto inside=load(id(0,4),1);
+    assert(!place(inside,false) && inside[0].id==id(0,4));
+    assert(place(inside)==1);
+    assert(!held(int(inside[0].id%512)-256,int(inside[0].id/512)-256));
+    for(int dx=-1;dx<=1;++dx)for(int dz=-1;dz<=1;++dz)
+        if(dx || dz)limits[id(dx,4+dz)]=29.9f;
+    auto enclosed=load(id(0,4),1);
+    assert(!place(enclosed) && enclosed[0].id==id(0,4));
+    for(int dx=-1;dx<=1;++dx)for(int dz=-1;dz<=1;++dz)
+        if(dx || dz)limits[id(dx,4+dz)]=1.e30f;
     auto gap=load(id(0,0),1);assert(!place(gap) && gap[0].id==id(0,0));
     auto bad=load(id(6,4),2);bad[1].id=512*512;assert(!place(bad));
     bad[1].id=from;bad[1].y=NAN;assert(!place(bad));
@@ -536,7 +625,7 @@ inline void run(Layout l={},Settlement path={}){
     auto lookup=[](Tile* out,uintptr_t,uint32_t index,float){
         *out={index,-1,((index/512)%32)*32+index%32};return out;
     };
-    auto reloadWheels=[&](){return spread.open(g.last().site,l,path,ws);};
+    auto reloadWheels=[&](){return spread.open(g.last().site,l,path,ws,&g.last());};
     assert(reloadWheels() && spread.used==2);
     auto center=id(7,6);
     const float atBirth[]={9.454f,9.001f,8.888f,9.707f,11.916f,9.802f,9.896f,9.788f,9.760f};
@@ -554,6 +643,33 @@ inline void run(Layout l={},Settlement path={}){
         assert(target==out.id && spread.pending.take(w,index,10.f)==index);
         return target;
     };
+    {
+        // A normal wheel transfer can refill a tread without forming
+        // an isolated peak. Use the real lookup/flow handoff on flat soil.
+        const auto core=id(3,4),edge=id(3,5),outer=id(3,6),inner=id(3,2);
+        assert(spread.under(core,true) && spread.under(edge,true));
+        assert(!spread.under(outer) && !spread.under(inner));
+        assert(divert(edge)==outer);
+        assert(divert(core)==outer);
+        press[outer]=30.f;assert(divert(core)==inner);
+        limits[inner]=30.f;assert(divert(core)==id(7,4));
+        a[id(7,4)]=30.f;assert(divert(core)==core);
+        a[id(7,4)]=press[outer]=limits[inner]=1.e30f;
+        grid[outer][0]=30.10f;assert(divert(core)==inner);
+        grid[outer][0]=30.f;
+        for(unsigned i=0;i<32;i++){
+            auto target=divert(edge);
+            assert(target!=edge && !spread.under(target));
+            assert((target%512)/32==(edge%512)/32 && (target/512)/32==(edge/512)/32);
+        }
+        // Normal movement or stale validation must not trigger a
+        // parked transfer on level ground.
+        put(m+l.tread,.4f);assert(reloadWheels() && divert(core)==core);
+        put(m+l.tread,0.f);assert(reloadWheels() && divert(edge)==outer);
+        assert(spread.open(g.last().site,l,path,ws) && divert(core)==core);
+        assert(reloadWheels());
+        puts("PASS. Parked wheel transfers, open edges, blocked destinations, same block and moving treads.");
+    }
     resetRing();
     assert(divert(center)==ring(3));
     grid[center][0]=13.437f;
